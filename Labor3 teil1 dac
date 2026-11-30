@@ -1,0 +1,212 @@
+//*****************************************************************************
+// Laborversuch 3, Teil 1: AD-Umsetzung mit externem DAC und Komparator
+// Treppenverfahren und Waegeverfahren (sukzessive Approximation)
+//
+// Hardware (Abbildung 1):
+//   Port K     (PK7..PK0) -> 8 Bit Eingang des externen DAC (Uout)
+//   Port D Pin 0 (PD0)    <- Ausgang des Komparators (Low, wenn Uout > UE)
+//   Port D Pin 1 (PD1)    <- Taster Stop
+//   Port L Pin 2 (PL2)    -> Triggerpuls (Flankenwechsel je Umsetzungszyklus)
+//   Port L Pin 1 (PL1)    -> EN linker BCD-Baustein (Vorkommastelle)
+//   Port L Pin 0 (PL0)    -> EN rechter BCD-Baustein (zwei Nachkommastellen)
+//   Port M     (PM7..PM0) -> D7..D0 des BCD-Displays
+//
+// Die interne RC-Oszillator-Frequenz (16 MHz, nicht praezise) wird genutzt.
+//*****************************************************************************
+#include <stdint.h>
+#include "inc/tm4c1294ncpdt.h"
+
+// Auswahl des Verfahrens (Anforderung 1: beide Verfahren sind implementiert)
+#define TREPPENVERFAHREN 1
+#define WAEGEVERFAHREN   2
+#define VERFAHREN        WAEGEVERFAHREN  // <=== hier umschalten
+
+// Pinbelegung Port D (Eingaenge)
+#define KOMPARATOR   0x01     // PD0: Low, wenn Uout > UE
+#define TASTER_STOP  0x02     // PD1: Taster Stop
+#define STOP_PEGEL   0x00     // Pegel an PD1 bei gedrueckter Taste (Annahme: Low aktiv)
+
+// Pinbelegung Port L (Ausgaenge)
+#define TRIGGER      0x04     // PL2: Triggerpuls
+#define EN_LINKS     0x02     // PL1: Enable linker BCD-Baustein
+#define EN_RECHTS    0x01     // PL0: Enable rechter BCD-Baustein
+#define EN_MASKE     0x03     // beide Enable-Leitungen
+
+#define DAC_WARTEZEIT_US 30   // Einschwingzeit DAC + Komparator (laut Hinweis ca. 30 us)
+#define ANZEIGE_US       100  // Zeit, die ein Baustein beim Beschreiben ausgewaehlt ist
+#define TAKTE_PRO_US     16   // 16 MHz => 16 Takte pro Mikrosekunde
+
+// Funktionsprototypen
+void init_ports(void);
+void init_timer(void);
+void wait_us(unsigned int us);
+unsigned char treppenverfahren(void);
+unsigned char waegeverfahren(void);
+void anzeige(unsigned char wert);
+
+void main(void)
+{
+    unsigned char ergebnis = 0;   // zuletzt ermittelter 8 Bit Wert (0..255)
+
+    init_ports();
+    init_timer();
+
+    while(1)
+    {
+        // Anforderung 3: bei gedrueckter Stop-Taste wird die Umsetzung ausgesetzt.
+        // Die Anzeige wird dabei weiter mit dem letzten Wert beschrieben.
+        while((GPIO_PORTD_AHB_DATA_R & TASTER_STOP) == STOP_PEGEL)
+            anzeige(ergebnis);
+
+        // Anforderung 2: Flankenwechsel am Triggerpin PL2 je Umsetzungszyklus
+        GPIO_PORTL_DATA_R ^= TRIGGER;
+
+        // Anforderung 1: AD-Umsetzung mit dem gewaehlten Verfahren
+#if VERFAHREN == TREPPENVERFAHREN
+        ergebnis = treppenverfahren();
+#else
+        ergebnis = waegeverfahren();
+#endif
+
+        // Anforderung 4: Spannung mit einer Vor- und zwei Nachkommastellen anzeigen
+        anzeige(ergebnis);
+    }
+}
+
+//*****************************************************************************
+// Ports initialisieren
+//*****************************************************************************
+void init_ports(void)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCGPIO_R = 0x00000E08;     // clock enable port D, K, L, M
+    wt++;                               // short wait before access
+
+    // Port D: PD0 (Komparator) und PD1 (Stop) als Eingaenge
+    GPIO_PORTD_AHB_DEN_R |= 0x03;       // digital enable PD0, PD1
+    GPIO_PORTD_AHB_DIR_R &= ~0x03;      // PD0, PD1 are inputs
+    GPIO_PORTD_AHB_PUR_R |= 0x03;       // weak pull-up (Komparator zieht nur nach Low)
+
+    // Port K: 8 Bit Ausgabe an den DAC
+    GPIO_PORTK_DEN_R = 0xFF;            // digital enable PK7..PK0
+    GPIO_PORTK_DIR_R = 0xFF;            // PK7..PK0 are outputs
+    GPIO_PORTK_DATA_R = 0x00;           // DAC startet bei 0 V
+
+    // Port L: PL2 Trigger, PL1/PL0 Enable der BCD-Bausteine
+    GPIO_PORTL_DEN_R = 0x07;            // digital enable PL2..PL0
+    GPIO_PORTL_DIR_R = 0x07;            // PL2..PL0 are outputs
+    GPIO_PORTL_DATA_R = 0x00;           // Trigger Low, beide Bausteine gesperrt
+
+    // Port M: Datenleitungen des BCD-Displays
+    GPIO_PORTM_DEN_R = 0xFF;            // digital enable PM7..PM0
+    GPIO_PORTM_DIR_R = 0xFF;            // PM7..PM0 are outputs
+    GPIO_PORTM_DATA_R = 0x00;
+}
+
+//*****************************************************************************
+// Timer 0 fuer wait_us: 32 Bit, One-Shot, aufwaertszaehlend
+//*****************************************************************************
+void init_timer(void)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCTIMER_R = 0x01;          // clock enable timer 0
+    wt++;                               // short wait before access
+    TIMER0_CTL_R &= 0xFFFFFFFE;         // stop timer 0
+    TIMER0_CFG_R = 0x00;                // timer 0 in 32 bit mode
+    TIMER0_TAMR_R |= 0x00000001;        // timer 0 in one shot mode
+    TIMER0_TAMR_R |= 0x00000010;        // timer in upward counting mode
+}
+
+//*****************************************************************************
+// Wartet us Mikrosekunden (us >= 1) mit Timer 0 im Polling-Betrieb
+//*****************************************************************************
+void wait_us(unsigned int us)
+{
+    TIMER0_TAILR_R = us * TAKTE_PRO_US - 1;   // upper count limit
+    TIMER0_ICR_R |= 0x00000001;               // clear timeout flag of timer 0A
+    TIMER0_CTL_R |= 0x00000001;               // start timer 0
+    while(!(TIMER0_RIS_R & 0x00000001));      // wait and poll flag for timer 0 timeout
+}
+
+//*****************************************************************************
+// Verfahren 1: Treppenverfahren
+// Der Wert wird von 0 an hochgezaehlt, bis der Komparator auf Low schaltet
+// (Uout > UE). Der letzte Wert davor ist proportional zu UE.
+//*****************************************************************************
+unsigned char treppenverfahren(void)
+{
+    unsigned char wert = 0;             // aktueller Eingangswert des DAC
+    unsigned char c;                    // Portwert von Port D
+
+    GPIO_PORTK_DATA_R = wert;           // Ausgabe 0000 0000
+    wait_us(DAC_WARTEZEIT_US);          // Komparatorsignal abwarten
+    c = GPIO_PORTD_AHB_DATA_R;          // Read all of Port D
+
+    // solange Uout <= UE (Komparator High) und noch nicht 255: naechste Stufe
+    while(((c & KOMPARATOR) == KOMPARATOR) && (wert < 255))
+    {
+        wert++;                         // naechste Treppenstufe
+        GPIO_PORTK_DATA_R = wert;
+        wait_us(DAC_WARTEZEIT_US);
+        c = GPIO_PORTD_AHB_DATA_R;
+    }
+
+    // Komparator ist gekippt: Uout > UE, also war die Stufe davor die letzte <= UE
+    if(((c & KOMPARATOR) == 0x00) && (wert > 0))
+        wert--;
+
+    return wert;
+}
+
+//*****************************************************************************
+// Verfahren 2: Waegeverfahren (sukzessive Approximation)
+// Von MSB bis LSB wird jedes Bit testweise gesetzt. Schaltet der Komparator
+// auf Low (Uout > UE), wird das Bit wieder geloescht.
+//*****************************************************************************
+unsigned char waegeverfahren(void)
+{
+    unsigned char wert = 0x00;          // Ergebnis, wird Bit fuer Bit aufgebaut
+    unsigned char maske;                // aktuell getestetes Bit
+    unsigned char c;                    // Portwert von Port D
+
+    for(maske = 0x80; maske != 0x00; maske >>= 1)   // MSB (Bit 7) bis LSB (Bit 0)
+    {
+        wert |= maske;                  // Bit testweise setzen
+        GPIO_PORTK_DATA_R = wert;       // Ausgabe an den DAC
+        wait_us(DAC_WARTEZEIT_US);      // Komparatorsignal abwarten
+        c = GPIO_PORTD_AHB_DATA_R;      // Read all of Port D
+        if((c & KOMPARATOR) == 0x00)    // Uout > UE: Bit wieder wegnehmen
+            wert &= ~maske;
+    }
+
+    return wert;
+}
+
+//*****************************************************************************
+// Anzeige: Wert (0..255) -> Spannung 0,00 V ... 4,98 V auf dem BCD-Display
+// Spannung in 10 mV: U = wert * 5 V / 256  =>  wert * 500 / 256 (ganzzahlig)
+// Linker Baustein:  D3..D0 = Vorkommastelle
+// Rechter Baustein: D7..D4 = erste, D3..D0 = zweite Nachkommastelle
+//*****************************************************************************
+void anzeige(unsigned char wert)
+{
+    unsigned int zentivolt = ((unsigned int)wert * 500) / 256;  // Spannung in 10 mV
+    unsigned char vor    = zentivolt / 100;           // Vorkommastelle
+    unsigned char zehntel = (zentivolt % 100) / 10;   // erste Nachkommastelle
+    unsigned char hundertstel = zentivolt % 10;       // zweite Nachkommastelle
+
+    // linker Baustein
+    GPIO_PORTL_DATA_R &= ~EN_MASKE;                   // beide Bausteine sperren
+    GPIO_PORTM_DATA_R = vor;                          // Daten anlegen
+    GPIO_PORTL_DATA_R |= EN_LINKS;                    // linken Baustein auswaehlen
+    wait_us(ANZEIGE_US);
+    GPIO_PORTL_DATA_R &= ~EN_MASKE;
+
+    // rechter Baustein
+    GPIO_PORTM_DATA_R = (zehntel << 4) | hundertstel; // Daten anlegen
+    GPIO_PORTL_DATA_R |= EN_RECHTS;                   // rechten Baustein auswaehlen
+    wait_us(ANZEIGE_US);
+    GPIO_PORTL_DATA_R &= ~EN_MASKE;
+}
