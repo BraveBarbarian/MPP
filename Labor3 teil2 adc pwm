@@ -1,33 +1,22 @@
-//*****************************************************************************
-// Laborversuch 3, Teil 2: Interner ADC und PWM-Steuerung
-// Die Y-Komponente eines Joysticks dimmt per PWM die Helligkeit einer LED.
-//
-// Hardware (Abbildung 2):
-//   Port E Pin 0 (PE0 = AIN3, ADC0) <- Y-Komponente des Joysticks
-//   Port M Pin 1 (PM1)              <- Taster SW des Joysticks
-//   Port M Pin 0 (PM0 = T2CCP0)     -> LED (PWM-Ausgang von Timer 2A)
-//
-// Timer 0 liefert einen 10 ms Takt (Polling), Timer 2A erzeugt das PWM-Signal.
-// Die interne RC-Oszillator-Frequenz (16 MHz, nicht praezise) wird genutzt.
-//*****************************************************************************
+
 #include <stdint.h>
 #include <stdio.h>
 #include "inc/tm4c1294ncpdt.h"
 
-// ADC: Spannungsteiler vor AIN3 (nur gueltig fuer Board im HAW-Labor)
+
 #define ADC_VREF   3300.0                              // voltage on V_REF+ pin in mV
 #define V_LSB      (ADC_VREF / 4096)                   // V_LSB voltage in mV
 #define V_COEFF    ((4.70 + 9.137) / 9.137 * V_LSB)    // Resistive voltage divider before AINx
 
-// PWM: Periode und Grenzen des Duty-Cycles (in Timer-Takten, 16 MHz)
+// PWM
 #define PWM_PERIODE  1600                      // 16 MHz / 10 kHz = 1600 Takte
 #define DUTY_MIN     (PWM_PERIODE * 5 / 100)   // 5 %  =   80 Takte High
 #define DUTY_MAX     (PWM_PERIODE * 95 / 100)  // 95 % = 1520 Takte High
 #define DUTY_STEP    5                         // Aenderung pro 10 ms (ca. 3 s von 5 % auf 95 %)
 
-// Joystick-Schwellen fuer die Y-Komponente (Ruhestellung ca. 2500 mV)
-#define JOY_RECHTS_MV  3000                    // darueber: Joystick nach rechts
-#define JOY_LINKS_MV   2000                    // darunter: Joystick nach links
+// Joystick-Schwellen fuer die Y-Komponente Ruhestellung bei ca. 1950-1970mV
+#define JOY_RECHTS_MV  2500                    // darueber: Joystick nach rechts
+#define JOY_LINKS_MV   1500                    // darunter: Joystick nach links
 
 #define TASTER_SW      0x02                    // PM1, Low aktiv (Pull-up)
 #define TICK_TAKTE     160000                  // 160000 / 16 MHz = 10 ms
