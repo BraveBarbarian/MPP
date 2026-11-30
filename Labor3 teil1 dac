@@ -1,30 +1,18 @@
-//*****************************************************************************
-// Laborversuch 3, Teil 1: AD-Umsetzung mit externem DAC und Komparator
-// Treppenverfahren und Waegeverfahren (sukzessive Approximation)
-//
-// Hardware (Abbildung 1):
-//   Port K     (PK7..PK0) -> 8 Bit Eingang des externen DAC (Uout)
-//   Port D Pin 0 (PD0)    <- Ausgang des Komparators (Low, wenn Uout > UE)
-//   Port D Pin 1 (PD1)    <- Taster Stop
-//   Port L Pin 2 (PL2)    -> Triggerpuls (Flankenwechsel je Umsetzungszyklus)
-//   Port L Pin 1 (PL1)    -> EN linker BCD-Baustein (Vorkommastelle)
-//   Port L Pin 0 (PL0)    -> EN rechter BCD-Baustein (zwei Nachkommastellen)
-//   Port M     (PM7..PM0) -> D7..D0 des BCD-Displays
-//
-// Die interne RC-Oszillator-Frequenz (16 MHz, nicht praezise) wird genutzt.
-//*****************************************************************************
-#include <stdint.h>
-#include "inc/tm4c1294ncpdt.h"
 
-// Auswahl des Verfahrens (Anforderung 1: beide Verfahren sind implementiert)
+#include <stdint.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include "tm4c1294ncpdt.h"
+
+
 #define TREPPENVERFAHREN 1
 #define WAEGEVERFAHREN   2
-#define VERFAHREN        WAEGEVERFAHREN  // <=== hier umschalten
+#define VERFAHREN 2 
 
 // Pinbelegung Port D (Eingaenge)
 #define KOMPARATOR   0x01     // PD0: Low, wenn Uout > UE
 #define TASTER_STOP  0x02     // PD1: Taster Stop
-#define STOP_PEGEL   0x00     // Pegel an PD1 bei gedrueckter Taste (Annahme: Low aktiv)
+#define STOP_PEGEL   0x00     // Pegel an PD1 
 
 // Pinbelegung Port L (Ausgaenge)
 #define TRIGGER      0x04     // PL2: Triggerpuls
@@ -32,8 +20,8 @@
 #define EN_RECHTS    0x01     // PL0: Enable rechter BCD-Baustein
 #define EN_MASKE     0x03     // beide Enable-Leitungen
 
-#define DAC_WARTEZEIT_US 30   // Einschwingzeit DAC + Komparator (laut Hinweis ca. 30 us)
-#define ANZEIGE_US       100  // Zeit, die ein Baustein beim Beschreiben ausgewaehlt ist
+#define DAC_WARTEZEIT_US 30   // Einschwingzeit DAC + Komparator
+#define ANZEIGE_US       100  // Zeit, die ein Baustein beim Beschreiben ausgewählt ist
 #define TAKTE_PRO_US     16   // 16 MHz => 16 Takte pro Mikrosekunde
 
 // Funktionsprototypen
@@ -68,14 +56,12 @@ void main(void)
         ergebnis = waegeverfahren();
 #endif
 
-        // Anforderung 4: Spannung mit einer Vor- und zwei Nachkommastellen anzeigen
+        //Anf 4
         anzeige(ergebnis);
     }
 }
 
-//*****************************************************************************
-// Ports initialisieren
-//*****************************************************************************
+//init ports
 void init_ports(void)
 {
     volatile int wt = 0;                // volatile keeps wt++ as a short delay
@@ -144,7 +130,7 @@ unsigned char treppenverfahren(void)
     wait_us(DAC_WARTEZEIT_US);          // Komparatorsignal abwarten
     c = GPIO_PORTD_AHB_DATA_R;          // Read all of Port D
 
-    // solange Uout <= UE (Komparator High) und noch nicht 255: naechste Stufe
+ 
     while(((c & KOMPARATOR) == KOMPARATOR) && (wert < 255))
     {
         wert++;                         // naechste Treppenstufe
