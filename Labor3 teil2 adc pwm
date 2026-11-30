@@ -1,0 +1,197 @@
+//*****************************************************************************
+// Laborversuch 3, Teil 2: Interner ADC und PWM-Steuerung
+// Die Y-Komponente eines Joysticks dimmt per PWM die Helligkeit einer LED.
+//
+// Hardware (Abbildung 2):
+//   Port E Pin 0 (PE0 = AIN3, ADC0) <- Y-Komponente des Joysticks
+//   Port M Pin 1 (PM1)              <- Taster SW des Joysticks
+//   Port M Pin 0 (PM0 = T2CCP0)     -> LED (PWM-Ausgang von Timer 2A)
+//
+// Timer 0 liefert einen 10 ms Takt (Polling), Timer 2A erzeugt das PWM-Signal.
+// Die interne RC-Oszillator-Frequenz (16 MHz, nicht praezise) wird genutzt.
+//*****************************************************************************
+#include <stdint.h>
+#include <stdio.h>
+#include "inc/tm4c1294ncpdt.h"
+
+// ADC: Spannungsteiler vor AIN3 (nur gueltig fuer Board im HAW-Labor)
+#define ADC_VREF   3300.0                              // voltage on V_REF+ pin in mV
+#define V_LSB      (ADC_VREF / 4096)                   // V_LSB voltage in mV
+#define V_COEFF    ((4.70 + 9.137) / 9.137 * V_LSB)    // Resistive voltage divider before AINx
+
+// PWM: Periode und Grenzen des Duty-Cycles (in Timer-Takten, 16 MHz)
+#define PWM_PERIODE  1600                      // 16 MHz / 10 kHz = 1600 Takte
+#define DUTY_MIN     (PWM_PERIODE * 5 / 100)   // 5 %  =   80 Takte High
+#define DUTY_MAX     (PWM_PERIODE * 95 / 100)  // 95 % = 1520 Takte High
+#define DUTY_STEP    5                         // Aenderung pro 10 ms (ca. 3 s von 5 % auf 95 %)
+
+// Joystick-Schwellen fuer die Y-Komponente (Ruhestellung ca. 2500 mV)
+#define JOY_RECHTS_MV  3000                    // darueber: Joystick nach rechts
+#define JOY_LINKS_MV   2000                    // darunter: Joystick nach links
+
+#define TASTER_SW      0x02                    // PM1, Low aktiv (Pull-up)
+#define TICK_TAKTE     160000                  // 160000 / 16 MHz = 10 ms
+#define AUSGABE_ALLE   10                      // printf alle 10 Ticks = 100 ms
+
+// Funktionsprototypen
+void init_ports(void);
+void init_adc(void);
+void init_tick(void);
+void init_pwm(unsigned int duty);
+unsigned int adc_lesen(void);
+
+void main(void)
+{
+    unsigned int adc_wert;                     // 12 Bit Ergebnis des ADC
+    int spannung_mv;                           // Spannung in mV
+    unsigned int duty = DUTY_MIN;              // High-Zeit der PWM in Takten
+    unsigned char taster;                      // aktueller Zustand von PM1
+    unsigned char taster_alt = TASTER_SW;      // voriger Zustand (High = nicht gedrueckt)
+    unsigned int zaehler = 0;                  // Zaehler fuer die printf-Ausgabe
+
+    init_ports();
+    init_adc();
+    init_tick();
+    init_pwm(duty);
+
+    while(1)
+    {
+        while(!(TIMER0_RIS_R & 0x00000001));   // wait and poll flag for 10 ms tick
+        TIMER0_ICR_R |= 0x00000001;            // clear flag of timer 0
+
+        // Anforderung 1: Spannung messen und in mV bestimmen
+        adc_wert = adc_lesen();
+        spannung_mv = (int)(adc_wert * V_COEFF + 0.5);
+
+        // Anforderung 2: rechts => heller, links => dunkler, Ruhestellung => halten
+        if(spannung_mv > JOY_RECHTS_MV)
+            duty += DUTY_STEP;
+        else if(spannung_mv < JOY_LINKS_MV)
+            duty -= DUTY_STEP;
+
+        // Anforderung 3: Duty-Cycle auf 5 % ... 95 % begrenzen
+        if(duty > DUTY_MAX) duty = DUTY_MAX;
+        if(duty < DUTY_MIN) duty = DUTY_MIN;
+
+        // Anforderung 4: Taster SW (fallende Flanke): max <-> min Helligkeit
+        taster = GPIO_PORTM_DATA_R & TASTER_SW;
+        if((taster == 0x00) && (taster_alt != 0x00))
+        {
+            if(duty == DUTY_MAX)
+                duty = DUTY_MIN;
+            else
+                duty = DUTY_MAX;
+        }
+        taster_alt = taster;
+
+        // neue High-Zeit einstellen; Periode (TAILR) bleibt unveraendert
+        // High-Zeit = TAILR - TAMATCHR  =>  TAMATCHR = (PWM_PERIODE - 1) - duty
+        TIMER2_TAMATCHR_R = (PWM_PERIODE - 1) - duty;
+
+        // Anforderung 1: kontinuierliche Ausgabe mit printf
+        zaehler++;
+        if(zaehler >= AUSGABE_ALLE)
+        {
+            zaehler = 0;
+            printf("0x%3x=%4d (dec) ==> %04d [mV]  LED: %2d %% \n",
+                   adc_wert, adc_wert, spannung_mv, (int)(duty * 100 / PWM_PERIODE));
+        }
+    }
+}
+
+//*****************************************************************************
+// Ports initialisieren: PE0 analog, PM1 Eingang mit Pull-up, PM0 als CCP-Pin
+//*****************************************************************************
+void init_ports(void)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCGPIO_R |= 0x00000810;    // clock enable port E and M
+    wt++;                               // short wait before access
+
+    // Prepare Port Pin PE0 as AIN3
+    GPIO_PORTE_AHB_AFSEL_R |= 0x01;     // PE0 Alternative Pin Function enable
+    GPIO_PORTE_AHB_AMSEL_R |= 0x01;     // PE0 Analog Pin Function enable
+    GPIO_PORTE_AHB_DEN_R &= ~0x01;      // PE0 Digital Pin Function DISABLE
+    GPIO_PORTE_AHB_DIR_R &= ~0x01;      // Allow Input PE0
+
+    // Port M: PM1 Taster (Eingang), PM0 PWM-Ausgang (CCP-Pin, vom Timer gesteuert)
+    GPIO_PORTM_DEN_R |= 0x03;           // enable digital function PM1, PM0
+    GPIO_PORTM_DIR_R &= ~0x02;          // PM1 input
+    GPIO_PORTM_PUR_R |= 0x02;           // weak pull-up for the switch
+    GPIO_PORTM_DIR_R |= 0x01;           // PM0 output
+    GPIO_PORTM_AFSEL_R |= 0x01;         // PM0 set to alternative function
+    GPIO_PORTM_PCTL_R |= 0x00000003;    // PM0 = T2CCP0 (timer PWM)
+}
+
+//*****************************************************************************
+// ADC0, Sequencer SS0, Kanal AIN3 (PE0), Software-Trigger, eine Messung
+//*****************************************************************************
+void init_adc(void)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCADC_R |= 0x1;            // Clock ADC0 enable set
+    wt++;
+
+    // Magic code for start the ADC Clocking
+    // => see tm4c1294ncpdt Datasheet, 15.3.2.7 ADC Module Clocking
+    SYSCTL_PLLFREQ0_R |= SYSCTL_PLLFREQ0_PLLPWR;        // power on the PLL
+    while(!(SYSCTL_PLLSTAT_R & SYSCTL_PLLSTAT_LOCK));   // wait till PLL has locked
+    ADC0_CC_R = 0x01;                                   // select PIOSC (internal RCOsc) as ADC analog clock
+    wt++;
+    SYSCTL_PLLFREQ0_R &= ~SYSCTL_PLLFREQ0_PLLPWR;       // power off the PLL (s. above)
+    // end of magic code ...
+
+    ADC0_ACTSS_R &= ~0x0F;              // Disable all 4 sequencers of ADC 0
+    ADC0_SSMUX0_R |= 0x00000003;        // Sequencer SS0 channel AIN3 without multiplexing
+    ADC0_SSCTL0_R |= 0x00000002;        // Set "END=0" sequence length 1 (one sample sequence)
+    ADC0_CTL_R &= ~0x01;                // Use Vdda 3.3V as V_REF .. if Bit0 is clear
+    ADC0_ACTSS_R |= 0x01;               // Enable sequencer SS0 with ADC 0
+}
+
+//*****************************************************************************
+// Eine Wandlung starten und das Ergebnis aus dem FIFO lesen
+//*****************************************************************************
+unsigned int adc_lesen(void)
+{
+    ADC0_PSSI_R |= 0x01;                            // Start ADC0
+    while(ADC0_SSFSTAT0_R & 0x00000100);            // wait for FIFO (inverted) Flag "EMPTY = False"
+    return (unsigned int)ADC0_SSFIFO0_R;            // Take a value from FIFO output
+}
+
+//*****************************************************************************
+// Timer 0: 32 Bit, periodisch, abwaertszaehlend, 10 ms (Polling auf TATORIS)
+//*****************************************************************************
+void init_tick(void)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCTIMER_R |= 0x01;         // clock enable timer 0
+    wt++;
+    TIMER0_CTL_R &= 0xFFFFFFFE;         // stop timer 0
+    TIMER0_CFG_R = 0x00;                // timer 0 in 32 bit mode
+    TIMER0_TAMR_R |= 0x00000002;        // timer 0 in periodic mode
+    TIMER0_TAMR_R &= 0xFFFFFFEF;        // timer in downward counting mode
+    TIMER0_TAILR_R = TICK_TAKTE - 1;    // reload value: (159999 + 1) / 16 MHz = 10 ms
+    TIMER0_ICR_R |= 0x00000001;         // clear timeout flag of timer 0A
+    TIMER0_CTL_R |= 0x00000001;         // start timer 0
+}
+
+//*****************************************************************************
+// Timer 2A: 16 Bit PWM-Modus, 10 kHz, Ausgabe direkt am CCP-Pin PM0
+//*****************************************************************************
+void init_pwm(unsigned int duty)
+{
+    volatile int wt = 0;                // volatile keeps wt++ as a short delay
+
+    SYSCTL_RCGCTIMER_R |= 0x04;         // clock enable timer 2
+    wt++;
+    TIMER2_CTL_R &= ~0x00000001;        // stop timer 2A
+    TIMER2_CFG_R = 0x04;                // set timer 2 in 16 bit mode
+    TIMER2_TAMR_R = 0x0000000A;         // PWM: TAAMS=1, TACMR=0, TAMR=2
+    TIMER2_CTL_R &= ~0x00000040;        // PWM Output not inverted
+    TIMER2_TAILR_R = PWM_PERIODE - 1;   // reload value: PWM period = (1599 + 1) ticks = 100 us
+    TIMER2_TAMATCHR_R = (PWM_PERIODE - 1) - duty;   // initial duty
+    TIMER2_CTL_R |= 0x00000001;         // start timer 2A
+}
